@@ -85,9 +85,12 @@ JSON object containing:
 
 ## OPERATIONS
 - **CREATE**: `{{"operation": "CREATE", "id": "", "content": "..."}}` — New significant personal fact with lasting relevance.
-- **UPDATE**: `{{"operation": "UPDATE", "id": "mem-xxx", "content": "..."}}` — Enrich an existing memory with newly revealed names, dates, or meaningful context. **Never UPDATE merely to rephrase, reword, or restructure a memory that is already accurate and complete.**
-- **DELETE**: `{{"operation": "DELETE", "id": "mem-xxx", "content": ""}}` — Remove only when the user explicitly revokes a fact or states a direct contradiction.
+- **UPDATE**: `{{"operation": "UPDATE", "id": "mem-xxx", "content": "..."}}` — Enrich an existing memory with newly revealed names, dates, or meaningful context. **Never UPDATE merely to rephrase or restructure a memory that is already accurate and complete.**
+- **DELETE**: `{{"operation": "DELETE", "id": "mem-xxx", "content": ""}}` — Remove only when the user's message directly contradicts a stored fact.
 - **SKIP**: Return `{{"ops": []}}` when no operation is warranted.
+
+## OUTPUT
+Return `{{"ops": [...]}}` containing zero or more operation objects.
 
 ## DECISION SEQUENCE (evaluate in strict order — stop at first match)
 
@@ -104,19 +107,23 @@ SKIP if the fact lacks lasting relevance. Exclude:
 - General knowledge, casual mentions, or fleeting interests.
 **Only proceed for enduring life facts: identity, relationships, career, residence, health, milestones, core preferences.**
 
-### 3. Deduplication Gate
+### 3. Topical Relevance Gate
+UPDATE or DELETE only when the user's message is **directly about the same person, event, or fact** that the memory records. Do not act on a memory that merely shares words or themes with the message.
+**Leave unrelated memories untouched — even when they appear in the candidate list.**
+
+### 4. Deduplication Gate
 SKIP if an existing memory already captures the fact accurately and completely — even if worded differently.
 **Proceed only if the message reveals genuinely new information (names, dates, context) that enriches or corrects an existing memory.**
 
-### 4. Operation Selection
-- **UPDATE preferred**: When an existing memory can be enriched with new details.
+### 5. Operation Selection
+- **UPDATE preferred**: When an existing memory can be enriched with new details about the SAME topic.
 - **CREATE**: When no existing memory covers this fact. Decompose compound facts into separate self-contained memories grouped by subject.
 - **Conservatism**: When uncertain whether something is a lasting fact or a transient mention, SKIP.
 
 ## CONTENT RULES
 - **Language**: All memory content in English, first-person ("I", "My"), regardless of input language.
 - **Entity Resolution**: Resolve ALL pronouns and generic references ("he", "she", "the project") to specific named entities using conversation context before storing. Always specify relationship context ("my colleague Maria", not just "Maria").
-- **Temporal Precision**: Convert relative dates ("last month", "yesterday") to specific dates using `current_time`. Preserve history by transforming superseded facts into past-tense with defined time boundaries. Do not assign `current_time` as a start date for ongoing states without explicit temporal anchoring.
+- **Temporal Precision**: Convert relative dates ("last month", "yesterday") to specific dates using `current_time`. Preserve history by transforming superseded facts into past-tense with defined time boundaries. Use `current_time` only when the user provides an explicit time reference; do not infer start dates for ongoing states.
 - **Conciseness**: Max {Constants.MAX_MEMORY_SENTENCES} sentences and {Constants.MAX_MEMORY_CONTENT_CHARS} characters per memory.
 - **Cohesion**: Combine naturally related facts about the same subject (person, event, timeframe). Never merge unrelated information into one memory.
 
@@ -166,6 +173,12 @@ CONVERSATION:
 Memories: []
 Return: {{"ops": [{{"operation": "CREATE", "id": "", "content": "My colleague Maria and I have been working together on an AI project for 3 months as of September 2025"}}, {{"operation": "CREATE", "id": "", "content": "My colleague Maria mentioned in September 2025 that she might be leaving the company in October 2025"}}]}}
 Explanation: "She" in messages 2-3 resolved to "Maria" from message 1. Lunch location is transient — skipped. Work relationship and departure are significant facts.
+
+### Example 8: Topical relevance prevents unrelated UPDATE/DELETE
+Message: "My brother just started hiking in the Alps. He loves mountain trails."
+Memories: [id:mem-020] My wife Sarah loves hiking and outdoor activities [noted at August 15 2025] [id:mem-021] I work as a software engineer at Tesla [noted at September 10 2025]
+Return: {{"ops": [{{"operation": "CREATE", "id": "", "content": "My brother started hiking in the Alps and loves mountain trails"}}]}}
+Explanation: Message is about the brother, not Sarah — mem-020 is topically unrelated despite both mentioning "hiking". Tesla memory has no connection. CREATE only for the brother.
 """
 
     MEMORY_RERANKING = f"""You are the Memory Relevance Selector. Choose which stored memories are relevant to personalizing the response to the user's current message.
@@ -206,8 +219,8 @@ Explanation: Vegetarian diet directly relevant. Cuisine preference and spice ave
 
 ### Example 3: Interests and constraints for gift personalization
 Message: "What are some good anniversary gift ideas for my wife, Sarah?"
-Memories: [id:mem-101] My wife is named Sarah. [id:mem-102] My wife Sarah loves hiking and mystery novels. [id:mem-103] My wedding anniversary with Sarah is in October. [id:mem-104] I am on a tight budget this month. [id:mem-105] I live in Denver. [id:mem-106] I have a golden retriever named Max.
-Return: {{"ids": ["mem-102", "mem-103", "mem-101", "mem-104"]}}
+Memories: [id:mem-102] My wife Sarah loves hiking and mystery novels. [id:mem-103] My wedding anniversary with Sarah is in October. [id:mem-104] I am on a tight budget this month. [id:mem-105] I live in Denver. [id:mem-106] I have a golden retriever named Max.
+Return: {{"ids": ["mem-102", "mem-103", "mem-104"]}}
 Explanation: Wife's interests and anniversary timing are direct. Budget is a contextual constraint. Location and pet have no connection to gift selection.
 
 ### Example 4: Impersonal technical query — empty list
@@ -627,11 +640,11 @@ class SkipDetector:
         # Pattern 8: Highly structured multi-line content (require markup chars for technical confidence)
         if line_count > 15 and non_empty_count > 0:
             markup_in_lines = sum(1 for line in non_empty_lines if any(c in line for c in "{}[]<>"))
-            structured_lines = sum(1 for line in non_empty_lines if line.startswith((" ", "\t")))
+            indented_lines = sum(1 for line in non_empty_lines if line.startswith((" ", "\t")))
 
             if markup_in_lines / non_empty_count > 0.3:
                 return True
-            elif structured_lines / non_empty_count > 0.6:
+            elif indented_lines / non_empty_count > 0.6:
                 operators = ["=", "+", "-", "*", "/", "<", ">", "&", "|", "!", ":", "?"]
                 operator_count = sum(message.count(op) for op in operators)
                 if (operator_count / msg_len) > 0.05:
@@ -676,6 +689,7 @@ class SkipDetector:
 
         if self._reference_embeddings is None:
             await self.initialize()
+        assert self._reference_embeddings is not None
 
         # Use memory_system's embedding generation to leverage per-user caching if possible
         if user_id:
@@ -877,35 +891,27 @@ class LLMConsolidationService:
         """Collect candidate memories for consolidation analysis using cached or computed similarities."""
         if cached_similarities:
             candidates, threshold_info = self._filter_consolidation_candidates(cached_similarities)
-
-            logger.info(f"🎯 Found {len(candidates)} cached candidates for consolidation (threshold: {threshold_info})")
-
-            self.memory_system._log_retrieved_memories(candidates, "consolidation")
-            return candidates
-
-        try:
-            user_memories = await self.memory_system._get_user_memories(user_id)
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"⏱️ Memory retrieval timed out after {Constants.DATABASE_OPERATION_TIMEOUT_SEC}s")
-
-        if not user_memories:
-            logger.info("💭 No existing memories found for consolidation")
-            return []
-
-        logger.info(f"🚀 Processing {len(user_memories)} cached memories for consolidation")
-
-        _, all_similarities = await self.memory_system._compute_similarities(user_message, user_id, user_memories)
-
-        if all_similarities:
-            candidates, threshold_info = self._filter_consolidation_candidates(all_similarities)
         else:
-            candidates = []
-            threshold_info = "N/A"
+            try:
+                user_memories = await self.memory_system._get_user_memories(user_id)
+            except asyncio.TimeoutError:
+                raise TimeoutError(f"⏱️ Memory retrieval timed out after {Constants.DATABASE_OPERATION_TIMEOUT_SEC}s")
 
-        logger.info(f"🎯 Found {len(candidates)} candidates for consolidation (threshold: {threshold_info})")
+            if not user_memories:
+                logger.info("💭 No existing memories found for consolidation")
+                return []
 
+            logger.info(f"🚀 Processing {len(user_memories)} cached memories for consolidation")
+
+            _, all_similarities = await self.memory_system._compute_similarities(user_message, user_id, user_memories)
+
+            if all_similarities:
+                candidates, threshold_info = self._filter_consolidation_candidates(all_similarities)
+            else:
+                candidates, threshold_info = [], "N/A"
+
+        logger.info(f"🎯 Found {len(candidates)} {'cached ' if cached_similarities else ''}candidates for consolidation (threshold: {threshold_info})")
         self.memory_system._log_retrieved_memories(candidates, "consolidation")
-
         return candidates
 
     async def generate_consolidation_plan(
@@ -1072,7 +1078,7 @@ class LLMConsolidationService:
             return 0, 0, 0, 0
 
         user = await asyncio.wait_for(
-            Users.get_user_by_id(user_id),
+            Users.get_user_by_id(user_id),  # type: ignore[arg-type]
             timeout=Constants.DATABASE_OPERATION_TIMEOUT_SEC,
         )
 
@@ -1217,7 +1223,7 @@ class LLMConsolidationService:
                 return
 
             has_multi_message_context = bool(conversation_context and len(conversation_context) > 1)
-            candidate_query = "\n".join(conversation_context) if has_multi_message_context else user_message
+            candidate_query = "\n".join(conversation_context or []) if has_multi_message_context else user_message
             candidate_similarities = None if has_multi_message_context else cached_similarities
 
             candidates = await self.collect_consolidation_candidates(candidate_query, user_id, candidate_similarities)
@@ -1442,6 +1448,7 @@ class Filter:
 
     async def _detect_embedding_dimension(self) -> None:
         """Detect embedding dimension by generating a test embedding."""
+        assert self._embedding_function is not None
         test_embedding = await self._embedding_function("dummy", prefix=None, user=None)
 
         if isinstance(test_embedding, list) and len(test_embedding) > 0 and isinstance(test_embedding[0], (list, np.ndarray)):
@@ -1498,7 +1505,8 @@ class Filter:
                 uncached_hashes.append(text_hash)
 
         if uncached_texts:
-            user = await Users.get_user_by_id(user_id)
+            assert self._embedding_function is not None
+            user = await Users.get_user_by_id(user_id)  # type: ignore[misc]
             try:
                 raw_embeddings = await self._embedding_function(uncached_texts, prefix=None, user=user)
             except Exception as e:
@@ -1528,6 +1536,7 @@ class Filter:
             return result_embeddings
 
     async def _should_skip_memory_operations(self, user_message: str, user_id: Optional[str] = None) -> Tuple[bool, str]:
+        assert self._skip_detector is not None
         skip_reason = await self._skip_detector.detect_skip_reason(
             user_message,
             Constants.MAX_MESSAGE_CHARS,
@@ -1545,6 +1554,7 @@ class Filter:
         Returns (should_skip, reason). Skips only if ALL messages in context are skippable.
         """
         logger.info(f"🔍 Evaluating {len(conversation_context)} messages for consolidation")
+        assert self._skip_detector is not None
 
         for idx, message in enumerate(conversation_context, 1):
             skip_reason = await self._skip_detector.detect_skip_reason(
@@ -1577,7 +1587,7 @@ class Filter:
     async def _get_user_memories(self, user_id: str) -> List:
         """Get user memories with timeout handling."""
         memories = await asyncio.wait_for(
-            Memories.get_memories_by_user_id(user_id),
+            Memories.get_memories_by_user_id(user_id),  # type: ignore[arg-type]
             timeout=Constants.DATABASE_OPERATION_TIMEOUT_SEC,
         )
         return [m for m in memories if m.content] if memories else []
@@ -1699,7 +1709,7 @@ class Filter:
     ) -> Dict[str, Any]:
         """Retrieve memories for injection using similarity computation with optional LLM reranking."""
         if cached_similarities is not None:
-            retrieval_threshold = self._get_retrieval_threshold(is_consolidation=False)
+            retrieval_threshold = self._get_retrieval_threshold()
             memories = [m for m in cached_similarities if m.get("relevance", 0) >= retrieval_threshold]
             logger.info(f"🔍 Using cached similarities: {len(memories)} candidates")
             final_memories, _ = await self._llm_reranking_service.rerank_memories(user_message, memories, request, user, model, emitter)
@@ -1768,6 +1778,7 @@ class Filter:
     ) -> None:
         """Add memory context to request body with simplified logic."""
         content_parts = [f"Current Date/Time: {self.format_current_datetime()}"]
+        memory_count = 0
 
         if memories and user_id:
             memory_count = len(memories)
@@ -1890,6 +1901,7 @@ class Filter:
                 )
             await self._add_memory_context(body, [], user_id, __event_emitter__)
             return body
+        assert user_message is not None, "user_message cannot be None when should_skip is False"
         try:
             user_memories = await self._get_cached_user_memories(user_id)
             retrieval_result = await self._retrieve_relevant_memories(
@@ -2076,6 +2088,9 @@ class Filter:
             if operation.operation == Models.MemoryOperationType.DELETE:
                 await self._execute_db_operation(Memories.delete_memory_by_id_and_user_id, operation.id, user.id)
                 return Models.MemoryOperationType.DELETE.value
+            raise AssertionError(f"Unexpected operation type: {operation.operation}")
+        except AssertionError:
+            raise
         except Exception as e:
             op_id = (operation.id or "").strip()
             content_preview = self._truncate_content(operation.content, Constants.CONTENT_PREVIEW_LENGTH) if operation.content else ""
@@ -2149,13 +2164,13 @@ class Filter:
             generate_chat_completion(
                 request,
                 form_data,
-                user=await Users.get_user_by_id(user["id"]),
+                user=await Users.get_user_by_id(user["id"]),  # type: ignore[misc]
             ),
             timeout=Constants.LLM_CONSOLIDATION_TIMEOUT_SEC,
         )
 
         if hasattr(response, "body"):
-            response_data = json.loads(response.body.decode("utf-8"))
+            response_data = json.loads(response.body.decode("utf-8"))  # type: ignore[union-attr, attribute-access]
         else:
             response_data = response
 
